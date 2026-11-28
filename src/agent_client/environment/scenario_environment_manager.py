@@ -214,10 +214,39 @@ class ScenarioEnvironmentManager:
         err_code, output = self.container.exec_run(clone_command.format(repository_name=self.repository_name))
 
         output = output.decode("utf-8")
+        if err_code != 0 and 'Clone succeeded, but checkout failed' in output and 'smudge filter lfs failed' in output:
+            err_code, output = self._finish_checkout_without_lfs_objects(output)
         if err_code != 0:
             raise ScenarioEnvironmentException(f'Could not clone repository {self.repository_name}:\n{output}')
         else:
             logging.info(f'Successfully cloned repository {self.repository_name}:\n{output}')
+
+    def _finish_checkout_without_lfs_objects(self, clone_output: str):
+        """
+        Finishes a clone whose checkout stopped because the default branch refers to a Git LFS object that the server
+        does not have. The Git LFS filter is switched off in this clone and the checkout is repeated, which leaves the
+        LFS files as the pointer files that the commits contain. The setting stays for the lifetime of the clone, so
+        that returning to the default branch in the scenario teardown does not stop at the same object.
+
+        Returns:
+            The error code of the repair (non-zero as well when the working tree is not clean afterwards) and the
+            output of the clone followed by that of the repair.
+        """
+        logging.warning(f'The checkout of {self.repository_name} failed in the Git LFS filter, '
+                        f'it is repeated with the filter switched off.')
+        output = clone_output
+        for command in (['git', 'config', 'filter.lfs.process', ''],
+                        ['git', 'config', 'filter.lfs.required', 'false'],
+                        ['git', 'checkout', '-f', 'HEAD']):
+            err_code, command_output = self.container.exec_run(command, workdir=self.repository_work_dir)
+            output += '\n' + command_output.decode('utf-8', errors='replace')
+            if err_code != 0:
+                return err_code, output
+        err_code, status = self.container.exec_run(['git', 'status', '--porcelain'], workdir=self.repository_work_dir)
+        status = status.decode('utf-8', errors='replace')
+        if err_code == 0 and status.strip():
+            return 1, output + '\nThe working tree is not clean after the repeated checkout:\n' + status[:2000]
+        return err_code, output
 
     def _get_default_branch_name(self):
         """

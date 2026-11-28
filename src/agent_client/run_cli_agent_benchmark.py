@@ -484,11 +484,11 @@ def run_scenario(container, manager: ScenarioEnvironmentManager, sample: SampleD
     }
     started = time.time()
     repository_ok = True
+    bundle = str(sample_log_dir / 'ground-truth.bundle')  # host side only, never inside the bind mount
     try:
         manager.set_scenario(copy.deepcopy(scenario))
         manager.set_scenario_type(scenario_type)
         manager.setup_scenario_preconditions()
-        bundle = str(sample_log_dir / 'ground-truth.bundle')  # host side only, never inside the bind mount
         if hide_ground_truth_commit:
             if is_merge:
                 hide_ground_truth(container, manager, scenario, bundle)
