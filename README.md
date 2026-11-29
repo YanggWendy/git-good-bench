@@ -42,28 +42,35 @@ All three scenarios are supported: `--scenario-types merge` (the default),
 
 To reproduce the original side of the parity experiment (mini-swe-agent 2.4.6
 with `deepseek-v4.1-flash` over an OpenAI-compatible chat completions endpoint,
-3 runs over the 60 GitGoodBench Lite merge samples):
+which is also the LLM judge; 3 runs over the 178 scenarios of GitGoodBench
+Lite: 60 merge, 59 interactive rebase and 59 iterative committing):
 
 ```bash
 git clone -b harbor-parity https://github.com/YanggWendy/git-good-bench.git
 cd git-good-bench
 docker build -f docker/cli-agent.Dockerfile -t gitgoodbench-cli-agent .
-pip install docker datasets "mini-swe-agent==2.4.6" "litellm==1.91.1"  # host side
+pip install docker datasets "mini-swe-agent==2.4.6" "litellm==1.111.0"  # host side
 
-export OPENAI_API_KEY=<parity gateway key>
-export OPENAI_BASE_URL=https://app-us.ppapi.ai/v1
+export OPENAI_API_KEY="your_api_key"
+export OPENAI_BASE_URL="your_openai_compatible_endpoint"
+export JUDGE_MODEL=deepseek-v4.1-flash
 python -m src.agent_client.run_cli_agent_benchmark --agent mini-swe-agent \
     --model openai/deepseek-v4.1-flash --image gitgoodbench-cli-agent \
-    --hide-ground-truth --runs 3 --run-name mswea-deepseek-v4.1-flash-aligned
+    --scenario-types merge chunk rebase \
+    --hide-ground-truth --runs 3 --run-name mswea-deepseek-v4.1-flash-lite
 python -m src.agent_client.summarize_cli_agent_results \
-    results/mswea-deepseek-v4.1-flash-aligned/results.jsonl
+    results/mswea-deepseek-v4.1-flash-lite/results.jsonl
 ```
 
-- `--hide-ground-truth` keeps the ground-truth merge commit away from the agent,
-  as the Harbor task images do: the commit is exported to a bundle on the host,
-  every ref except `current-scenario-branch` and the incoming parent is deleted,
-  the `origin` remote is removed and the container is detached from its
-  networks; the bundle is fetched back before the evaluation.
+The parity runs used commit `7ea9315` of this branch. Later commits only record
+which model id served the judge and update this README.
+
+- `--hide-ground-truth` keeps the original commits away from the agent, as the
+  Harbor task images do: the merge commit, or the commits of the chain for
+  iterative committing, are moved to a bundle on the host, every ref except
+  `current-scenario-branch` and the incoming parent is deleted, the `origin`
+  remote is removed and the container is detached from its networks; the
+  bundle is fetched back before the evaluation.
 - `--agent oracle` commits the ground-truth merge (expected 60/60) and
   `--agent nop` does nothing (expected 0).
 - `--scenario-types chunk rebase` runs the two scenarios of the
@@ -73,15 +80,27 @@ python -m src.agent_client.summarize_cli_agent_results \
   `--oracle-mode` counts it as solved without asking the judge.
 - `--shard k/n` runs disjoint subsets in parallel processes; the results file is
   resumable.
+- The Harbor adapter leaves out `coil_kt_coil_file_commit_chain_0003`, whose
+  rebase cannot be set up. The parity runs passed the other 119 sample ids with
+  `--sample-ids`.
 - On macOS, put `--work-dir` on a case-sensitive volume: some repositories have
   paths that differ only by case.
 - The image defaults to `python:3.10-slim`, the base of the original harness
   container; the parity runs used `--build-arg BASE_IMAGE=ubuntu:24.04`.
 
-Parity result (solve rate, mean ± sample SEM over 3 runs): 40.56 ± 2.00 with
-this harness and 41.67 ± 0.96 with the Harbor adapter. The setup, the known
-differences between the two sides and the per-run results are documented in
-`src/gitgoodbench/parity/README.md` of the adapter.
+Parity result (solve rate in %, mean ± sample SEM over 3 runs):
+
+| Scenario | Scenarios | This harness | Harbor adapter |
+|----------|-----------|--------------|----------------|
+| Merge | 60 | 37.22 ± 1.47 | 38.33 ± 1.92 |
+| Interactive rebase | 59 | 54.24 ± 3.39 | 51.98 ± 0.56 |
+| Iterative committing | 59 | 45.20 ± 0.56 | 42.37 ± 2.94 |
+| All | 178 | 45.51 ± 1.49 | 44.19 ± 0.99 |
+
+An earlier experiment on the 60 merge samples gave 40.56 ± 2.00 and
+41.67 ± 0.96. The setup, the known differences between the two sides and the
+per-run results are documented in `src/gitgoodbench/parity/README.md` of the
+adapter.
 
 ## Scraping Repositories
 You can use the `RepositoryDataScraper` to scrape your own repository or extend it
