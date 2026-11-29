@@ -543,6 +543,7 @@ def run_scenario(container, manager: ScenarioEnvironmentManager, sample: SampleD
                                   host_agent_work_dir=str(manager.host_agent_work_dir))
             evaluator.set_scenario(scenario)
             evaluator.set_scenario_type(scenario_type)
+            judge.SERVED_MODELS.clear()
             solved = bool(evaluator.evaluate())
             metadata = evaluator.get_evaluation_metadata()
             evaluation = {'solved': solved,
@@ -551,6 +552,7 @@ def run_scenario(container, manager: ScenarioEnvironmentManager, sample: SampleD
             if not is_merge:
                 llm_responses = metadata.get('llm_responses')
                 evaluation['llm_responses'] = json.loads(llm_responses) if llm_responses else None
+                evaluation['judge_served_models'] = list(judge.SERVED_MODELS)
         record['solved'] = solved
         record['status'] = 'evaluated'
         (sample_log_dir / 'evaluation.json').write_text(json.dumps(evaluation, indent=2))
