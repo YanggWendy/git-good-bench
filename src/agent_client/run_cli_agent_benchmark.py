@@ -52,7 +52,8 @@ from typing import Dict, List, Optional, Set, Tuple
 import docker
 from docker.types import Mount
 
-from src.agent_client.agents.cli_agent import CliAgent, build_agent
+from src.agent_client.agents.cli_agent import (KILL_ALL_PROCESSES, CliAgent, SandboxMiniSweAgent, build_agent,
+                                               without_leading_blank_lines)
 from src.agent_client.data.cli_prompt_provider import CliPromptProvider
 from src.agent_client.data.hf_dataset_provider import LITE_DATASET, HFGitDatasetProvider
 from src.agent_client.environment.evaluator import Evaluator
@@ -73,7 +74,8 @@ MERGE_CONTEXTS = [
     AvailableContext.FILES_WITH_CONFLICTS,
     AvailableContext.ALL_MERGE_CONFLICTS,
 ]
-AGENT_ENV_VARS = ('OPENAI_API_KEY', 'OPENAI_BASE_URL')
+# OPENAI_API_BASE is the second name Harbor gives the endpoint in the agent's environment.
+AGENT_ENV_VARS = ('OPENAI_API_KEY', 'OPENAI_BASE_URL', 'OPENAI_API_BASE')
 # Command line names of the scenarios. A file_commit_chain sample is run as
 # chunk, then rebase, the order of run_agent_client.py.
 SCENARIO_TYPES = {
@@ -103,6 +105,14 @@ def parse_args() -> argparse.Namespace:
                         help='Scenarios to run (default: merge). chunk and rebase are the two scenarios of the '
                              'file_commit_chain samples and need the LLM judge')
     parser.add_argument('--agent', choices=['codex', 'mini-swe-agent', 'oracle', 'nop'], default='codex')
+    parser.add_argument('--capture', action='store_true',
+                        help='mini-swe-agent in the container, without a model call: its deterministic test model '
+                             'runs the collectors of docker/parity as an agent command and submits. Saves the '
+                             'state and the environment an agent starts from and the prompt it receives.')
+    parser.add_argument('--probe-hosts', nargs='*', default=None,
+                        help='With --capture: hosts whose reachability from an agent command is recorded')
+    parser.add_argument('--skip-evaluation', action='store_true',
+                        help='Stop after the agent: no evaluation, the record gets the status "captured"')
     parser.add_argument('--model', default=None,
                         help='Model name passed to the agent (codex: provider model id; mini-swe-agent: litellm name such as openai/<model>)')
     parser.add_argument('--base-url', default=os.environ.get('OPENAI_BASE_URL'),
@@ -110,6 +120,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument('--wire-api', choices=['chat', 'responses'], default='chat',
                         help='Codex wire API for a custom --base-url provider (default: %(default)s)')
     parser.add_argument('--runs', type=int, default=1, help='Runs per sample (default: %(default)s)')
+    parser.add_argument('--run-index', type=int, default=None,
+                        help='Only make the run with this number (default: runs 1 to --runs). For one process, '
+                             'and so one fresh container, per run.')
     parser.add_argument('--run-name', default=None, help='Results sub-directory (default: <agent>-<model>-<date>)')
     parser.add_argument('--results-dir', default='results', help='Where results are written (default: %(default)s)')
     parser.add_argument('--image', default='gitgoodbench-cli-agent:latest',
@@ -117,6 +130,26 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument('--work-dir', default='agent_work_dir',
                         help='Host directory bind-mounted at /usr/code in the container (default: %(default)s)')
     parser.add_argument('--agent-timeout', type=int, default=1800, help='Seconds per agent run (default: %(default)s)')
+    parser.add_argument('--agent-in-container', action='store_true',
+                        help='mini-swe-agent: run the agent inside the scenario container, as Harbor does, instead '
+                             'of on the host. The image must hold the agent (docker/parity/Dockerfile).')
+    parser.add_argument('--container-cpus', type=float, default=None,
+                        help='CPU limit of the scenario container (default: none)')
+    parser.add_argument('--container-pids-limit', type=int, default=None,
+                        help='Process limit of the scenario container (default: none)')
+    parser.add_argument('--setup-git-abbrev', type=int, default=None,
+                        help='core.abbrev in the container while the scenario is set up and the prompt is built, '
+                             'removed before the agent starts. The Harbor tasks quote ids with 7 characters; Git '
+                             'would choose more in a large clone.')
+    parser.add_argument('--container-memory', default=None,
+                        help='Memory limit of the scenario container, e.g. 4g (default: none)')
+    parser.add_argument('--no-git-lfs', action='store_true',
+                        help='Do not install Git LFS in the container: files stored with LFS stay pointer files, '
+                             'as in the Harbor task images')
+    parser.add_argument('--agent-phase-hook', default=None,
+                        help='Executable called on the host as `<hook> restrict|open <container name>` around the '
+                             'agent phase when the ground truth is hidden. It replaces the disconnection of the '
+                             'container from its networks and has to leave only the model endpoint reachable.')
     parser.add_argument('--hide-ground-truth', action='store_true',
                         help='After the scenario is set up, drop every ref the scenario does not need and prune the '
                              'clone, so that the ground truth (the merge commit, or the commits of an iterative '
@@ -173,7 +206,8 @@ def write_env_file(directory: Path) -> Optional[str]:
     return path
 
 
-def start_container(client: docker.DockerClient, image: str, host_work_dir: Path, name: str):
+def start_container(client: docker.DockerClient, image: str, host_work_dir: Path, name: str,
+                    cpus: Optional[float] = None, memory: Optional[str] = None, pids_limit: Optional[int] = None):
     """Starts the long-lived scenario container with the work directory bind-mounted at /usr/code.
 
     Mirrors ``DockerManager.run_container``: ``tail -f /dev/null`` keeps the
@@ -188,6 +222,9 @@ def start_container(client: docker.DockerClient, image: str, host_work_dir: Path
         working_dir=CONTAINER_WORK_DIR,
         environment={'GIT_TERMINAL_PROMPT': '0'},
         mounts=[Mount(target=CONTAINER_WORK_DIR, source=str(host_work_dir), type='bind')],
+        **({'nano_cpus': int(cpus * 1_000_000_000)} if cpus else {}),
+        **({'mem_limit': memory} if memory else {}),
+        **({'pids_limit': pids_limit} if pids_limit else {}),
     )
     deadline = time.time() + 300
     while time.time() < deadline:
@@ -365,6 +402,24 @@ def set_network(container, connected: bool) -> None:
             raise ScenarioEnvironmentException(f'docker network {"connect" if connected else "disconnect"} failed: {result.stderr.strip()}')
 
 
+def set_agent_phase(container, restricted: bool, hook: Optional[str]) -> None:
+    """Limits what the container can reach while the agent works, or lifts the limit.
+
+    Without a hook the container is disconnected from its networks (the agent
+    then runs on the host). With a hook, for an agent that runs inside the
+    container, the hook has to leave only the model endpoint reachable.
+    """
+    if not hook:
+        set_network(container, connected=not restricted)
+        return
+    result = subprocess.run([hook, 'restrict' if restricted else 'open', container.name],
+                            capture_output=True, text=True, timeout=300)
+    if result.returncode != 0:
+        raise ScenarioEnvironmentException(
+            f'agent phase hook {"restrict" if restricted else "open"} failed: '
+            f'{(result.stdout + result.stderr).strip()[-2000:]}')
+
+
 def exec_output(container, manager: ScenarioEnvironmentManager, command: str) -> str:
     err_code, output = container.exec_run(['bash', '-c', command], workdir=manager.repository_work_dir)
     if err_code != 0:
@@ -453,7 +508,9 @@ def new_manager(container, sample: SampleDataRowV4, host_agent_work_dir: Path,
 def run_scenario(container, manager: ScenarioEnvironmentManager, sample: SampleDataRowV4, scenario: dict,
                  run_index: int, agent: CliAgent, host_work_dir: Path, run_dir: Path,
                  env_file: Optional[str], hide_ground_truth_commit: bool = False,
-                 scenario_type: ScenarioType = ScenarioType.MERGE, oracle_mode: bool = False) -> Tuple[Dict, bool]:
+                 scenario_type: ScenarioType = ScenarioType.MERGE, oracle_mode: bool = False,
+                 agent_phase_hook: Optional[str] = None, skip_evaluation: bool = False,
+                 setup_git_abbrev: Optional[int] = None) -> Tuple[Dict, bool]:
     """Sets up the scenario, runs the agent, evaluates and tears the scenario down.
 
     Returns:
@@ -486,6 +543,8 @@ def run_scenario(container, manager: ScenarioEnvironmentManager, sample: SampleD
     repository_ok = True
     bundle = str(sample_log_dir / 'ground-truth.bundle')  # host side only, never inside the bind mount
     try:
+        if setup_git_abbrev:
+            container.exec_run(f'git config --system core.abbrev {setup_git_abbrev}')
         manager.set_scenario(copy.deepcopy(scenario))
         manager.set_scenario_type(scenario_type)
         manager.setup_scenario_preconditions()
@@ -494,12 +553,14 @@ def run_scenario(container, manager: ScenarioEnvironmentManager, sample: SampleD
                 hide_ground_truth(container, manager, scenario, bundle)
             else:
                 hide_chain_ground_truth(container, manager, scenario_type, scenario, bundle)
-            set_network(container, connected=False)
+            set_agent_phase(container, restricted=True, hook=agent_phase_hook)
             record['ground_truth_hidden'] = True
             repository_ok = False  # the pruned clone is not reusable for another run
         prompt = build_prompt(container, manager, sample, scenario_type, scenario, record)
         (host_shared_dir / 'prompt.md').write_text(prompt)
         (sample_log_dir / 'prompt.md').write_text(prompt)
+        if setup_git_abbrev:
+            container.exec_run('git config --system --unset core.abbrev')
         record['setup_s'] = round(time.time() - started, 1)
 
         logging.info(f'[{label}] running agent {agent.name}')
@@ -512,6 +573,14 @@ def run_scenario(container, manager: ScenarioEnvironmentManager, sample: SampleD
         record['agent_exit_code'] = agent_run.exit_code
         record['agent_timed_out'] = agent_run.timed_out
         record['agent_duration_s'] = agent_run.duration_s
+        # Compared with the prompt as the agent's task was read from the file (line endings as text).
+        prompt_as_read = (sample_log_dir / 'prompt.md').read_text()
+        record.update(prompt_delivery(
+            host_shared_dir / 'mini-swe-agent.trajectory.json',
+            without_leading_blank_lines(prompt_as_read) if isinstance(agent, SandboxMiniSweAgent)
+            else prompt_as_read))
+        # Nothing the agent started may still run when its files are read and the ground truth returns.
+        kill_leftover_processes(container, label)
         (sample_log_dir / 'agent-output-tail.txt').write_text(agent_run.output_tail)
         for item in host_shared_dir.iterdir():
             if item.name == 'prompt.md':
@@ -522,8 +591,12 @@ def run_scenario(container, manager: ScenarioEnvironmentManager, sample: SampleD
             else:
                 shutil.copy2(item, target)
 
+        if skip_evaluation:
+            record['status'] = 'captured'
+            record.pop('solved', None)
+            return record, repository_ok
         if hide_ground_truth_commit:
-            set_network(container, connected=True)
+            set_agent_phase(container, restricted=False, hook=agent_phase_hook)
             restore_ground_truth(container, manager, scenario, bundle)
         if oracle_mode and not is_merge and is_original_history(container, manager, scenario):
             # The judge can only call the original history a tie, which the first author agreed to count as solved.
@@ -564,7 +637,7 @@ def run_scenario(container, manager: ScenarioEnvironmentManager, sample: SampleD
         kill_leftover_processes(container, label)
         if hide_ground_truth_commit:
             try:
-                set_network(container, connected=True)
+                set_agent_phase(container, restricted=False, hook=agent_phase_hook)
             except Exception as e:  # noqa: BLE001
                 logging.warning(f'[{label}] could not reconnect the container network: {e}')
             Path(bundle).unlink(missing_ok=True)
@@ -581,6 +654,26 @@ def run_scenario(container, manager: ScenarioEnvironmentManager, sample: SampleD
     return record, repository_ok
 
 
+def prompt_delivery(trajectory: Path, prompt: str) -> Dict:
+    """Whether the trajectory of mini-swe-agent shows the complete prompt in the agent's first user message."""
+    if not trajectory.exists():
+        return {'trajectory_saved': False}
+    try:
+        messages = json.loads(trajectory.read_text()).get('messages', [])
+    except ValueError:
+        return {'trajectory_saved': False}
+    texts = []
+    for message in messages:
+        if message.get('role') == 'user':
+            content = message.get('content')
+            if isinstance(content, list):
+                content = ''.join(part.get('text', '') for part in content if isinstance(part, dict))
+            texts.append(content or '')
+            break
+    return {'trajectory_saved': True, 'prompt_bytes': len(prompt.encode()),
+            'prompt_delivered': bool(texts) and prompt in texts[0]}
+
+
 def kill_leftover_processes(container, label: str) -> None:
     """Kill every process the agent left behind in the container.
 
@@ -589,10 +682,8 @@ def kill_leftover_processes(container, label: str) -> None:
     running inside the container and would compete for CPU with the following runs. Only the
     container's init process (``tail -f /dev/null``) and the killing shell survive.
     """
-    script = ('for p in $(ps -o pid= -A); do [ "$p" -ne 1 ] && [ "$p" -ne $$ ] && kill -9 "$p" 2>/dev/null; '
-              'done; true')
     try:
-        err_code, output = container.exec_run(['sh', '-c', script], privileged=False)
+        err_code, output = container.exec_run(['sh', '-c', KILL_ALL_PROCESSES], privileged=False)
     except Exception as e:  # noqa: BLE001
         logging.warning(f'[{label}] could not kill leftover processes: {e}')
         return
@@ -613,7 +704,11 @@ def main() -> int:
     shard_index, shard_count = parse_shard(args.shard)
 
     agent = build_agent(args.agent, model=args.model, base_url=args.base_url, wire_api=args.wire_api,
-                        timeout_s=args.agent_timeout)
+                        timeout_s=args.agent_timeout, in_container=args.agent_in_container,
+                        capture=args.capture, probe_hosts=args.probe_hosts)
+    run_indices = [args.run_index] if args.run_index else list(range(1, args.runs + 1))
+    if args.no_git_lfs:
+        ScenarioEnvironmentManager._setup_git_lfs = lambda self: None
     scenario_types = [SCENARIO_TYPES[name] for name in SCENARIO_TYPES if name in args.scenario_types]
     if args.agent == 'oracle' and args.hide_ground_truth:
         raise SystemExit('--agent oracle takes the ground truth from the clone and cannot be combined with '
@@ -636,9 +731,15 @@ def main() -> int:
         'dataset': args.dataset_path or args.dataset,
         'scenario_types': [scenario_type.value for scenario_type in scenario_types],
         'samples': [sample.id for sample in samples],
-        'runs': args.runs,
+        'runs': run_indices,
         'shard': args.shard,
         'image': args.image,
+        'container_cpus': args.container_cpus,
+        'container_memory': args.container_memory,
+        'container_pids_limit': args.container_pids_limit,
+        'setup_git_abbrev': args.setup_git_abbrev,
+        'git_lfs': not args.no_git_lfs,
+        'agent_phase_hook': bool(args.agent_phase_hook),
         'hide_ground_truth': args.hide_ground_truth,
         'oracle_mode': args.oracle_mode,
         'judge': judge.judge_settings() if any(t is not ScenarioType.MERGE for t in scenario_types) else None,
@@ -655,7 +756,9 @@ def main() -> int:
         stale.remove(force=True)
     except docker.errors.NotFound:
         pass
-    container = start_container(client, args.image, host_work_dir, container_name)
+    container = start_container(client, args.image, host_work_dir, container_name,
+                                cpus=args.container_cpus, memory=args.container_memory,
+                                pids_limit=args.container_pids_limit)
     # The rebase scenario pauses the rebase with ../sequence_editor.sh, as run_agent_client.py sets it up.
     shutil.copyfile(SEQUENCE_EDITOR, host_work_dir / 'sequence_editor.sh')
     (host_work_dir / 'sequence_editor.sh').chmod(0o755)
@@ -667,7 +770,7 @@ def main() -> int:
             sample_scenario_types = [scenario_type for scenario_type in scenario_types
                                      if SAMPLE_TYPE_OF[SCENARIO_NAMES[scenario_type]] == sample.sample_type]
             pending = [(scenario_type, run) for scenario_type in sample_scenario_types
-                       for run in range(1, args.runs + 1)
+                       for run in run_indices
                        if (sample.id, scenario_type.value, run) not in done]
             if not pending:
                 logging.info(f'[{sample.id}] all runs done, skipping')
@@ -698,7 +801,10 @@ def main() -> int:
                 record, repository_ok = run_scenario(container, manager, sample, scenario, run, agent,
                                                      host_work_dir, run_dir, env_file,
                                                      hide_ground_truth_commit=args.hide_ground_truth,
-                                                     scenario_type=scenario_type, oracle_mode=args.oracle_mode)
+                                                     scenario_type=scenario_type, oracle_mode=args.oracle_mode,
+                                                     agent_phase_hook=args.agent_phase_hook,
+                                                     skip_evaluation=args.skip_evaluation,
+                                                     setup_git_abbrev=args.setup_git_abbrev)
                 append_result(results_file, record)
                 if (scenario_type, run) != pending[-1]:
                     if not repository_ok:

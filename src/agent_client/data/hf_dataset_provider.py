@@ -7,7 +7,12 @@ instead, so that the harness can run outside the original infrastructure.
 """
 from typing import Generator, Iterable, Optional
 
-from datasets import load_dataset
+import json
+
+try:
+    from datasets import load_dataset
+except ImportError:  # only a local .jsonl export can be read then
+    load_dataset = None
 
 from src.data_processing_scripts.schemas import SampleDataRowV4
 
@@ -32,7 +37,12 @@ class HFGitDatasetProvider:
             sample_ids: Only keep these sample ids (None keeps all). Unknown ids raise a ValueError.
             dataset_path: Local ``.json``/``.jsonl``/``.parquet``/``.csv`` export to read instead of the Hub.
         """
-        if dataset_path:
+        if dataset_path and dataset_path.endswith('.jsonl') and load_dataset is None:
+            with open(dataset_path) as f:
+                rows = [json.loads(line) for line in f if line.strip()]
+        elif load_dataset is None:
+            raise ImportError('the datasets package is needed for everything except a local .jsonl export')
+        elif dataset_path:
             if dataset_path.endswith(('.json', '.jsonl')):
                 file_type = 'json'
             elif dataset_path.endswith('.csv'):

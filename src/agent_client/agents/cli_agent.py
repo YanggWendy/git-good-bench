@@ -7,6 +7,7 @@ prepared by ``ScenarioEnvironmentManager``. The agent reads its prompt from a
 file that is shared with the container and works directly in the checkout; the
 environment setup and the evaluation are not touched.
 """
+import json
 import shlex
 import subprocess
 import time
@@ -17,6 +18,48 @@ from typing import Dict, List, Optional
 # parity experiment run the agent in the same way.
 CODEX_EXEC_FLAGS = ('--dangerously-bypass-approvals-and-sandbox --skip-git-repo-check '
                     '--json --enable unified_exec')
+
+
+# Kills every process of the container except its init process and the killing
+# shell. Reads /proc, so it does not need procps in the image.
+KILL_ALL_PROCESSES = ('for d in /proc/[0-9]*; do p=${d#/proc/}; '
+                      '[ "$p" -ne 1 ] && [ "$p" -ne $$ ] && kill -9 "$p" 2>/dev/null; done; true')
+
+
+SUBMIT_COMMAND = 'echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT'
+
+
+def task_config_yaml(task: str) -> str:
+    """A mini-swe-agent config file that holds the task.
+
+    ``--task=<text>`` is one command line argument, and Linux limits one
+    argument to 128 KB; some prompts are longer. mini-swe-agent reads
+    ``run.task`` of a config file the same way (``minisweagent/run/mini.py``).
+    """
+    import yaml
+
+    text = yaml.safe_dump({'run': {'task': task}}, allow_unicode=True)
+    if yaml.safe_load(text)['run']['task'] != task:
+        raise ValueError('the task text does not survive the YAML file')
+    return text
+
+
+def without_leading_blank_lines(prompt: str) -> str:
+    """The prompt as Harbor hands an instruction to its agent.
+
+    Harbor drops the blank lines an instruction starts with (``strip_canary`` in
+    ``harbor/models/task/task.py``); the interactive rebase prompt starts with one.
+    """
+    lines = prompt.split('\n')
+    first = next((i for i, line in enumerate(lines) if line.strip()), len(lines))
+    return '\n'.join(lines[first:])
+
+
+def deterministic_outputs(commands: List[str]) -> List[dict]:
+    """Answers for mini-swe-agent's deterministic test model: one command per step, then submit."""
+    return [{'role': 'assistant', 'content': f'Step {i}.',
+             'extra': {'actions': [{'command': command}], 'cost': 0.0, 'timestamp': 0}}
+            for i, command in enumerate([*commands, SUBMIT_COMMAND], start=1)]
 
 
 @dataclass
@@ -55,6 +98,10 @@ class CliAgent:
         """Bash command that stops a still running agent after a timeout."""
         return 'true'
 
+    def environment(self) -> Dict[str, str]:
+        """Variables set for the agent process in addition to the ones of ``env_file``."""
+        return {}
+
     def run(self, container_id: str, workdir: str, prompt_file: str, log_dir: str, scenario: dict,
             env_file: Optional[str] = None, host_prompt_file: Optional[str] = None,
             host_log_dir: Optional[str] = None) -> AgentRun:
@@ -74,6 +121,8 @@ class CliAgent:
         docker_command: List[str] = ['docker', 'exec', '-w', workdir]
         if env_file:
             docker_command += ['--env-file', env_file]
+        for key, value in self.environment().items():
+            docker_command += ['--env', f'{key}={value}']
         docker_command += [container_id, 'bash', '-c', self.command(prompt_file, log_dir, scenario)]
 
         start = time.time()
@@ -238,6 +287,105 @@ class MiniSweAgent(CliAgent):
                         duration_s=round(time.time() - start, 1), output_tail=(output or '')[-4000:])
 
 
+class SandboxMiniSweAgent(CliAgent):
+    """mini-swe-agent installed in the scenario container and run there, as Harbor runs it.
+
+    The image must hold the agent, see ``docker/parity/Dockerfile``. The command
+    is the one Harbor's mini-swe-agent agent builds for an OpenAI-compatible
+    endpoint, the ``X-Session-ID`` header included, so the agent process, its
+    working directory and the way its commands run are the same on both sides.
+    One thing differs from Harbor's command, on both sides of the parity run:
+    the task is given in a config file instead of ``--task`` (see
+    ``task_config_yaml``). The task is the prompt without the blank lines it
+    starts with, which Harbor removes from an instruction.
+
+    With ``capture`` no model is called. mini-swe-agent runs with its
+    deterministic test model, whose first command runs the collectors of
+    ``docker/parity`` and whose second one submits. The collectors therefore
+    see what a command of the agent sees, and the trajectory shows the prompt
+    the agent received.
+    """
+
+    name = 'mini-swe-agent'
+    LITELLM_TIMEOUT_S = 3600  # Harbor's _DEFAULT_LITELLM_TIMEOUT_SEC
+    COLLECTORS = ('collect_task_state.py', 'collect_environment.py')
+
+    def __init__(self, model: str, base_url: Optional[str] = None, timeout_s: int = 1800, capture: bool = False,
+                 probe_hosts: Optional[List[str]] = None):
+        super().__init__(timeout_s=timeout_s)
+        self.model = model
+        self.base_url = base_url
+        self.capture = capture
+        self.probe_hosts = probe_hosts or []
+        self._session_id: Optional[str] = None
+
+    def describe(self) -> Dict[str, object]:
+        return {**super().describe(), 'model': self.model, 'base_url': self.base_url,
+                'execution': 'in-container', 'config': 'mini', 'litellm_timeout_s': self.LITELLM_TIMEOUT_S,
+                'task_passed_as': 'run.task of a config file',
+                'model_class': 'deterministic (no model call)' if self.capture else None}
+
+    def environment(self) -> Dict[str, str]:
+        return {'MSWEA_CONFIGURED': 'true', 'MSWEA_COST_TRACKING': 'ignore_errors'}
+
+    def kill_command(self) -> str:
+        return KILL_ALL_PROCESSES
+
+    def capture_command(self, log_dir: str) -> str:
+        probes = ''.join(f' --probe-host {shlex.quote(host)}' for host in self.probe_hosts)
+        return (f'python3 {shlex.quote(log_dir)}/collect_task_state.py . --output {shlex.quote(log_dir)}/task-state.json'
+                f' && python3 {shlex.quote(log_dir)}/collect_environment.py{probes}'
+                f' --output {shlex.quote(log_dir)}/environment.json && echo captured')
+
+    def command(self, prompt_file: str, log_dir: str, scenario: dict) -> str:
+        config_flags = f'-c mini -c model.model_kwargs.timeout={self.LITELLM_TIMEOUT_S} '
+        if self._session_id:
+            header = f'model.model_kwargs.extra_headers.X-Session-ID={self._session_id}'
+            config_flags += f'-c {shlex.quote(header)} '
+        if self.base_url:
+            config_flags += f"-c {shlex.quote('model.model_kwargs.api_base=' + self.base_url)} "
+        config_flags += f'-c {shlex.quote(log_dir + "/task.yaml")} '
+        if self.capture:
+            outputs = json.dumps(deterministic_outputs([self.capture_command(log_dir)]))
+            config_flags += ('-c model.model_class=deterministic -c environment.timeout=900 '
+                             f'-c {shlex.quote("model.outputs=" + outputs)} ')
+        trajectory = f'{log_dir}/mini-swe-agent.trajectory.json'
+        # The harness starts the container with GIT_TERMINAL_PROMPT=0 for its own clone; a Harbor sandbox has no
+        # such variable.
+        return ('unset GIT_TERMINAL_PROMPT; '
+                'if [ -f "$HOME/.local/bin/env" ]; then . "$HOME/.local/bin/env"; '
+                'else export PATH="$HOME/.local/bin:$PATH"; fi; '
+                f'mini-swe-agent --yolo --model={shlex.quote(self.model)} '
+                f'--output={shlex.quote(trajectory)} --cost-limit 0 '
+                f'{config_flags}'
+                f'--exit-immediately 2>&1 </dev/null | tee {shlex.quote(log_dir + "/mini-swe-agent.txt")}')
+
+    def run(self, container_id: str, workdir: str, prompt_file: str, log_dir: str, scenario: dict,
+            env_file: Optional[str] = None, host_prompt_file: Optional[str] = None,
+            host_log_dir: Optional[str] = None) -> AgentRun:
+        import shutil
+        from pathlib import Path
+
+        if not host_prompt_file or not host_log_dir:
+            raise ValueError('mini-swe-agent needs the host paths of the prompt and the log directory')
+        host_dir = Path(host_log_dir)
+        task = without_leading_blank_lines(Path(host_prompt_file).read_text())
+        (host_dir / 'task.yaml').write_text(task_config_yaml(task))
+        helpers = ['task.yaml']
+        if self.capture:
+            source = Path(__file__).resolve().parents[3] / 'docker' / 'parity'
+            for name in self.COLLECTORS:
+                shutil.copyfile(source / name, host_dir / name)
+            helpers += self.COLLECTORS
+        self._session_id = f'{Path(log_dir).parent.name}-{Path(log_dir).name}__agent'
+        try:
+            return super().run(container_id, workdir, prompt_file, log_dir, scenario, env_file=env_file,
+                               host_prompt_file=host_prompt_file, host_log_dir=host_log_dir)
+        finally:
+            for name in helpers:
+                (host_dir / name).unlink(missing_ok=True)
+
+
 class OracleAgent(CliAgent):
     """Reproduces the ground truth.
 
@@ -281,7 +429,8 @@ class NopAgent(CliAgent):
 
 
 def build_agent(name: str, model: Optional[str] = None, base_url: Optional[str] = None,
-                wire_api: str = 'chat', timeout_s: int = 1800) -> CliAgent:
+                wire_api: str = 'chat', timeout_s: int = 1800, in_container: bool = False,
+                capture: bool = False, probe_hosts: Optional[List[str]] = None) -> CliAgent:
     if name == 'codex':
         if not model:
             raise ValueError('--model is required for the codex agent')
@@ -289,6 +438,11 @@ def build_agent(name: str, model: Optional[str] = None, base_url: Optional[str] 
     if name == 'mini-swe-agent':
         if not model:
             raise ValueError('--model is required for the mini-swe-agent agent')
+        if in_container:
+            return SandboxMiniSweAgent(model=model, base_url=base_url, timeout_s=timeout_s, capture=capture,
+                                       probe_hosts=probe_hosts)
+        if capture:
+            raise ValueError('--capture needs --agent-in-container')
         return MiniSweAgent(model=model, base_url=base_url, timeout_s=timeout_s)
     if name == 'oracle':
         return OracleAgent(timeout_s=timeout_s)
